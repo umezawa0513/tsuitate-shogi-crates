@@ -96,6 +96,11 @@ enum PlaneWriter {
     LastRealDrop,
     CapturePosition,
     MyCaptureKind(PieceKind),
+    LastCheckKingCandidateCertain,
+    LastCheckKingCandidateFarOnly,
+    LastCheckAttackNear,
+    LastRealMoveByPiece(PieceKind),
+    LastRealMoveToPromoted(PieceKind),
 }
 
 impl PlaneWriter {
@@ -157,6 +162,11 @@ impl PlaneWriter {
             ["last_real_drop"] => Ok(Self::LastRealDrop),
             ["capture_pos"] => Ok(Self::CapturePosition),
             ["my_capture_kind", piece] => Ok(Self::MyCaptureKind(kind(piece)?)),
+            ["last_check_king_candidate_certain"] => Ok(Self::LastCheckKingCandidateCertain),
+            ["last_check_king_candidate_far_only"] => Ok(Self::LastCheckKingCandidateFarOnly),
+            ["last_check_attack_near"] => Ok(Self::LastCheckAttackNear),
+            ["last_real_move_by_piece", piece] => Ok(Self::LastRealMoveByPiece(kind(piece)?)),
+            ["last_real_move_to_promoted", piece] => Ok(Self::LastRealMoveToPromoted(kind(piece)?)),
             _ => Err(format!("unknown observation plane writer {value:?}")),
         }
     }
@@ -187,8 +197,10 @@ struct DriverConfig {
     output_to_engine_square: Vec<usize>,
     engine_to_output_square: Vec<Option<usize>>,
     writers: Vec<PlaneWriter>,
-    // king_candidate・kept_king_candidate_* の writer のどれかを選んだときだけ、着手前後の自駒・利きを取る。
+    // king_candidate・kept_king_candidate_*・last_check_* の writer のどれかを選んだときだけ、着手前後の自駒・利きを取る。
     king_candidate: bool,
+    // last_check_* の writer のどれかを選んだときだけ、観測のたびに直近の王手の値を入れ替える。
+    last_check: bool,
     assemble_inputs: bool,
     history_frames: usize,
     history_channels: Vec<usize>,
@@ -281,6 +293,11 @@ struct SideState {
     king_candidate: Option<Vec<f32>>,
     // king_candidate と同じ値。反則の指し直しでは消さず、次のこのプレイヤーの本手で作り直すか消す。
     kept_king_candidate: Option<Vec<f32>>,
+    // 直近の王手の値: このプレイヤーの王手の本手の後の手番の観測 (kept_king_candidate がある観測) での、
+    // KingCandidate と同じ値 (取られたマスの補正を含む) と、自駒の近い利きのあるマスを 1.0 にした面
+    // (出力 square 順)。その観測のたびに入れ替え、ほかの観測・着手では変えない。
+    last_check_king_candidate: Option<Vec<f32>>,
+    last_check_attack_near: Option<Vec<f32>>,
 }
 
 // 途中局面から始める局の、Python から受け取る状態 (initial_states の 1 要素)。マスは絶対座標の
@@ -301,6 +318,11 @@ struct PySideToMoveStart {
     // キーが無ければ None (この状態を渡さない呼び出し側のため)。
     #[pyo3(default)]
     kept_king_candidate: Option<Vec<f32>>,
+    // キーが無ければ None (この状態を渡さない呼び出し側のため)。
+    #[pyo3(default)]
+    last_check_king_candidate: Option<Vec<f32>>,
+    #[pyo3(default)]
+    last_check_attack_near: Option<Vec<f32>>,
 }
 
 #[derive(FromPyObject)]
@@ -393,6 +415,16 @@ impl InitialState {
         {
             return Err("kept_king_candidate must have one value per square".to_string());
         }
+        if let Some(king) = &mover.last_check_king_candidate
+            && king.len() != config.square_count
+        {
+            return Err("last_check_king_candidate must have one value per square".to_string());
+        }
+        if let Some(near) = &mover.last_check_attack_near
+            && near.len() != config.square_count
+        {
+            return Err("last_check_attack_near must have one value per square".to_string());
+        }
         let side_to_move = SideState {
             self_last_check: mover.self_last_check,
             turn_fouled: mover.turn_fouled,
@@ -404,6 +436,8 @@ impl InitialState {
             my_capture_to: mover.my_capture_to.map(start_square).transpose()?,
             king_candidate: mover.king_candidate.clone(),
             kept_king_candidate: mover.kept_king_candidate.clone(),
+            last_check_king_candidate: mover.last_check_king_candidate.clone(),
+            last_check_attack_near: mover.last_check_attack_near.clone(),
         };
         let opponent = SideState {
             self_last_check: state.opponent.self_last_check,
@@ -1101,9 +1135,82 @@ impl GameSlot {
                         Self::fill_channel(&mut frame, channel, config, 1.0);
                     }
                 }
+                PlaneWriter::LastCheckKingCandidateCertain
+                | PlaneWriter::LastCheckKingCandidateFarOnly => {
+                    if let Some(king) = &side.last_check_king_candidate {
+                        // 直近の王手の値 (取られたマスの補正を含む) のうち、確定 (1.0) か
+                        // 飛び利きのみ (0.5) のマスを 1.0 にする。
+                        let target = if matches!(writer, PlaneWriter::LastCheckKingCandidateCertain)
+                        {
+                            1.0
+                        } else {
+                            0.5
+                        };
+                        let start = channel * config.square_count;
+                        for (index, value) in king.iter().enumerate() {
+                            if *value == target {
+                                frame[start + index] = 1.0;
+                            }
+                        }
+                    }
+                }
+                PlaneWriter::LastCheckAttackNear => {
+                    if let Some(near) = &side.last_check_attack_near {
+                        let start = channel * config.square_count;
+                        frame[start..start + config.square_count].copy_from_slice(near);
+                    }
+                }
+                PlaneWriter::LastRealMoveByPiece(kind) => {
+                    // LastRealTo と同じ面に、移動元を -1.0 で書き足す (駒打ちは移動先だけ)。
+                    if side.last_real_kind == Some(kind) {
+                        match side.last_real_move {
+                            Some(Move::Normal { from, to, .. }) => {
+                                Self::write_square(&mut frame, channel, from, color, config, -1.0);
+                                Self::write_square(&mut frame, channel, to, color, config, 1.0);
+                            }
+                            Some(Move::Drop { to, .. }) => {
+                                Self::write_square(&mut frame, channel, to, color, config, 1.0);
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                PlaneWriter::LastRealMoveToPromoted(kind) => {
+                    // LastRealToPromoted と同じ面と値に、移動元を -1.0 で書き足す。駒打ちで成駒は生じない。
+                    if side.last_real_kind == Some(kind)
+                        && let Some(Move::Normal { from, to, .. }) = side.last_real_move
+                    {
+                        let value = if side.last_real_promoted { 2.0 } else { 1.0 };
+                        Self::write_square(&mut frame, channel, from, color, config, -1.0);
+                        Self::write_square(&mut frame, channel, to, color, config, value);
+                    }
+                }
             }
         }
         frame
+    }
+
+    // env.observe の直近の王手の値の入れ替え (observation.last_check_values): 王手の本手の後の手番の観測
+    // (kept_king_candidate がある観測) で、KingCandidate と同じ値 (取られたマスの補正を含む) と、自駒の
+    // 近い利きのあるマスを 1.0 にした面で入れ替える。
+    fn refresh_last_check(&mut self, color: Color, config: &DriverConfig) {
+        let color_index = DriverConfig::color_index(color);
+        let Some(kept) = &self.side[color_index].kept_king_candidate else {
+            return;
+        };
+        let king = self.king_candidate_with_capture(kept, color, config);
+        let near_counts = self.game.attack_counts(color, true, Some(1));
+        let mut near = vec![0.0_f32; config.square_count];
+        for square in Square::all() {
+            if let Some(index) = config.output_square(square, color)
+                && Self::attack_value(&near_counts, square, config) > 0
+            {
+                near[index] = 1.0;
+            }
+        }
+        let side = &mut self.side[color_index];
+        side.last_check_king_candidate = Some(king);
+        side.last_check_attack_near = Some(near);
     }
 
     fn legal_mask(&self, color: Color, config: &DriverConfig) -> Vec<u8> {
@@ -1238,6 +1345,9 @@ impl GameSlot {
             return Err("observe_batch called twice without apply_batch".to_string());
         }
         let color = self.game.position().side_to_move();
+        if config.last_check {
+            self.refresh_last_check(color, config);
+        }
         let frame = self.encode_frame(color, config);
         let opponent_board = self.opponent_board(color, config);
         let mask = self.legal_mask(color, config);
@@ -1599,6 +1709,17 @@ impl PySelfPlayBatch {
                     | PlaneWriter::KeptKingCandidateCertain
                     | PlaneWriter::KeptKingCandidateWithFar
                     | PlaneWriter::KeptKingCandidateFarOnly
+                    | PlaneWriter::LastCheckKingCandidateCertain
+                    | PlaneWriter::LastCheckKingCandidateFarOnly
+                    | PlaneWriter::LastCheckAttackNear
+            )
+        });
+        let last_check = writers.iter().any(|writer| {
+            matches!(
+                writer,
+                PlaneWriter::LastCheckKingCandidateCertain
+                    | PlaneWriter::LastCheckKingCandidateFarOnly
+                    | PlaneWriter::LastCheckAttackNear
             )
         });
         if history_channels
@@ -1662,6 +1783,7 @@ impl PySelfPlayBatch {
             engine_to_output_square,
             writers,
             king_candidate,
+            last_check,
             assemble_inputs,
             history_frames,
             history_channels,
