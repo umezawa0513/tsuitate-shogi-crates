@@ -101,6 +101,11 @@ enum PlaneWriter {
     LastCheckAttackNear,
     LastRealMoveByPiece(PieceKind),
     LastRealMoveToPromoted(PieceKind),
+    PiecePositionNoKing,
+    AttackNear,
+    AttackFarUnknown,
+    PremoveAttackNear,
+    PremoveAttackFarUnknown,
 }
 
 impl PlaneWriter {
@@ -167,6 +172,11 @@ impl PlaneWriter {
             ["last_check_attack_near"] => Ok(Self::LastCheckAttackNear),
             ["last_real_move_by_piece", piece] => Ok(Self::LastRealMoveByPiece(kind(piece)?)),
             ["last_real_move_to_promoted", piece] => Ok(Self::LastRealMoveToPromoted(kind(piece)?)),
+            ["piece_pos_no_king"] => Ok(Self::PiecePositionNoKing),
+            ["attack_near"] => Ok(Self::AttackNear),
+            ["attack_far_unknown"] => Ok(Self::AttackFarUnknown),
+            ["premove_attack_near"] => Ok(Self::PremoveAttackNear),
+            ["premove_attack_far_unknown"] => Ok(Self::PremoveAttackFarUnknown),
             _ => Err(format!("unknown observation plane writer {value:?}")),
         }
     }
@@ -201,6 +211,11 @@ struct DriverConfig {
     king_candidate: bool,
     // last_check_* の writer のどれかを選んだときだけ、観測のたびに直近の王手の値を入れ替える。
     last_check: bool,
+    // attack_near・attack_far_unknown・premove_attack_* の writer のどれかを選んだときだけ、観測のたびに
+    // 飛び利き 1 マス目までの利き数を取る。
+    near_attack: bool,
+    // premove_attack_* の writer のどれかを選んだときだけ、着手の直前に相手の利き数を取る。
+    premove_attack: bool,
     assemble_inputs: bool,
     history_frames: usize,
     history_channels: Vec<usize>,
@@ -298,6 +313,10 @@ struct SideState {
     // (出力 square 順)。その観測のたびに入れ替え、ほかの観測・着手では変えない。
     last_check_king_candidate: Option<Vec<f32>>,
     last_check_attack_near: Option<Vec<f32>>,
+    // このプレイヤーの自駒の利き数 (全部と、飛び利き 1 マス目まで。SFEN 順) を、相手の直前の本手の
+    // 直前の盤面で取ったもの (env の _premove_reach)。相手の本手のたびに入れ替える。None なら
+    // 現局面の値を使う。
+    premove_attack: Option<(Vec<u8>, Vec<u8>)>,
 }
 
 // 途中局面から始める局の、Python から受け取る状態 (initial_states の 1 要素)。マスは絶対座標の
@@ -438,6 +457,7 @@ impl InitialState {
             kept_king_candidate: mover.kept_king_candidate.clone(),
             last_check_king_candidate: mover.last_check_king_candidate.clone(),
             last_check_attack_near: mover.last_check_attack_near.clone(),
+            premove_attack: None,
         };
         let opponent = SideState {
             self_last_check: state.opponent.self_last_check,
@@ -746,6 +766,34 @@ impl GameSlot {
         raw[row * config.board_size + column]
     }
 
+    // observation._write_attack_near_far_binary_planes: attacks.reach_from_game の近 (飛び利き 1 マス目
+    // までの利き数) が 0 より大きいマスか (近)、遠 (全部 - 近) が 0 より大きく近が 0 のマスか (不明) に 1.0。
+    fn write_near_far(
+        frame: &mut [f32],
+        channel: usize,
+        all: &[u8],
+        near: &[u8],
+        unknown: bool,
+        color: Color,
+        config: &DriverConfig,
+    ) {
+        for square in Square::all() {
+            if config.output_square(square, color).is_none() {
+                continue;
+            }
+            let near_count = Self::attack_value(near, square, config);
+            let all_count = Self::attack_value(all, square, config);
+            let on = if unknown {
+                near_count == 0 && all_count > near_count
+            } else {
+                near_count > 0
+            };
+            if on {
+                Self::write_square(frame, channel, square, color, config, 1.0);
+            }
+        }
+    }
+
     // attacks.reach_from_game と env._own_board を、king_candidate が使う形で取る。
     fn own_view(&self, color: Color, config: &DriverConfig) -> OwnView {
         let all_counts = self.game.attack_counts(color, true, None);
@@ -841,6 +889,9 @@ impl GameSlot {
         let info = self.game.last_info();
         let attack_counts = self.game.attack_counts(color, true, None);
         let piece_attack_counts = self.game.attack_counts_by_piece_kind(color, true, None);
+        let near_attack_counts = config
+            .near_attack
+            .then(|| self.game.attack_counts(color, true, Some(1)));
         let fouls = self.game.fouls();
         let own_remaining = if color == Color::Black {
             fouls[0]
@@ -1185,6 +1236,55 @@ impl GameSlot {
                         Self::write_square(&mut frame, channel, to, color, config, value);
                     }
                 }
+                PlaneWriter::PiecePositionNoKing => {
+                    // PiecePosition から玉を除き、自駒に 1.0。
+                    let mut pieces = self.game.position().player_bitboard(color);
+                    while let Some(square) = pieces.pop() {
+                        if !self
+                            .game
+                            .position()
+                            .piece_at(square)
+                            .is_some_and(|piece| piece.piece_kind() == PieceKind::King)
+                        {
+                            Self::write_square(&mut frame, channel, square, color, config, 1.0);
+                        }
+                    }
+                }
+                PlaneWriter::AttackNear | PlaneWriter::AttackFarUnknown => {
+                    let near = near_attack_counts
+                        .as_deref()
+                        .expect("near attack counts are taken for near/far writers");
+                    Self::write_near_far(
+                        &mut frame,
+                        channel,
+                        &attack_counts,
+                        near,
+                        matches!(writer, PlaneWriter::AttackFarUnknown),
+                        color,
+                        config,
+                    );
+                }
+                PlaneWriter::PremoveAttackNear | PlaneWriter::PremoveAttackFarUnknown => {
+                    // 相手の直前の本手の直前の盤面での値。相手の本手がまだ無ければ現局面の値 (env と同じ)。
+                    let (all, near) = match &side.premove_attack {
+                        Some((all, near)) => (all.as_slice(), near.as_slice()),
+                        None => (
+                            attack_counts.as_slice(),
+                            near_attack_counts
+                                .as_deref()
+                                .expect("near attack counts are taken for premove writers"),
+                        ),
+                    };
+                    Self::write_near_far(
+                        &mut frame,
+                        channel,
+                        all,
+                        near,
+                        matches!(writer, PlaneWriter::PremoveAttackFarUnknown),
+                        color,
+                        config,
+                    );
+                }
             }
         }
         frame
@@ -1429,6 +1529,15 @@ impl GameSlot {
         let before = config
             .king_candidate
             .then(|| self.own_view(pending.color, config));
+        // env.apply の before_reach[opponent]: 着手の直前の盤面での相手の利き数。本手なら相手の
+        // premove_attack にする。
+        let opponent_premove = config.premove_attack.then(|| {
+            let opponent = pending.color.flip();
+            (
+                self.game.attack_counts(opponent, true, None),
+                self.game.attack_counts(opponent, true, Some(1)),
+            )
+        });
         let moved = self.game.make_move_raw(mv);
         self.ply = self.ply.saturating_add(1);
 
@@ -1478,6 +1587,9 @@ impl GameSlot {
                 side.last_real_promoted = promoted;
                 side.my_capture_kind = capture_kind;
                 side.my_capture_to = Some(move_to(mv));
+                if let Some(premove) = opponent_premove {
+                    self.side[1 - side_index].premove_attack = Some(premove);
+                }
                 if let Some(capture_kind) = capture_kind {
                     self.last_capture_kind = Some(capture_kind);
                     self.last_capture_board_kind = captured_board_kind.or(Some(capture_kind));
@@ -1722,6 +1834,16 @@ impl PySelfPlayBatch {
                     | PlaneWriter::LastCheckAttackNear
             )
         });
+        let premove_attack = writers.iter().any(|writer| {
+            matches!(
+                writer,
+                PlaneWriter::PremoveAttackNear | PlaneWriter::PremoveAttackFarUnknown
+            )
+        });
+        let near_attack = premove_attack
+            || writers.iter().any(|writer| {
+                matches!(writer, PlaneWriter::AttackNear | PlaneWriter::AttackFarUnknown)
+            });
         if history_channels
             .iter()
             .chain(real_history_channels.iter())
@@ -1784,6 +1906,8 @@ impl PySelfPlayBatch {
             writers,
             king_candidate,
             last_check,
+            near_attack,
+            premove_attack,
             assemble_inputs,
             history_frames,
             history_channels,
