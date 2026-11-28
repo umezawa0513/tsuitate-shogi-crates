@@ -11,6 +11,7 @@ use shogi_core::{Color, Move, Piece, PieceKind, Square};
 use shogi_legality_extended::Setting;
 use tsuitate_game::{Info, csa_to_move, csa_to_piece_kind};
 
+use crate::foul_mask2::{FoulMask2Observation, PieceTotals, foul_mask2_actions};
 use crate::game_api::{ATTACK_COUNT_PIECE_KINDS, GameApi};
 use crate::rl::{action_index_to_move, legal_action_indices_for_position};
 
@@ -190,6 +191,10 @@ struct DriverConfig {
     initial_fouls: i8,
     draw_move_count: u16,
     foul_mask: bool,
+    // 局ごとの (先手, 後手) にマスク 2 (観測から反則と確定する手、foul_mask2.rs) を使うか。空なら全局で使わない。
+    foul_mask2: Vec<[bool; 2]>,
+    // マスク 2 の入力の駒の総数 (initial_sfen から数える)。
+    piece_totals: PieceTotals,
     foul_free: bool,
     ban_first_moves: bool,
     banned_first_actions: HashSet<usize>,
@@ -233,6 +238,12 @@ struct DriverConfig {
 impl DriverConfig {
     fn color_index(color: Color) -> usize {
         if color == Color::Black { 0 } else { 1 }
+    }
+
+    fn uses_foul_mask2(&self, game_index: usize, color: Color) -> bool {
+        self.foul_mask2
+            .get(game_index)
+            .is_some_and(|sides| sides[Self::color_index(color)])
     }
 
     fn output_square(&self, square: Square, color: Color) -> Option<usize> {
@@ -362,6 +373,9 @@ struct PyInitialState {
     // エンジンの直前の手 (手番側自身の反則の手のときだけ。CSA)。
     last_move: Option<String>,
     foul_excluded: Vec<usize>,
+    // 手番側のこのターンの反則の手 (CSA、古い順)。マスク 2 の入力。キーが無ければ空。
+    #[pyo3(default)]
+    turn_fouls: Vec<String>,
     side_to_move: PySideToMoveStart,
     opponent: PyOpponentStart,
     // 共有の直前の駒取り (駒種, 盤上の駒種, マス)。
@@ -374,6 +388,7 @@ struct InitialState {
     side: [SideState; 2],
     last_capture: Option<(PieceKind, PieceKind, Square)>,
     foul_excluded: Vec<bool>,
+    turn_fouls: Vec<Move>,
 }
 
 fn start_square((file, rank): (u8, u8)) -> Result<Square, String> {
@@ -483,11 +498,20 @@ impl InitialState {
                 .get_mut(*action)
                 .ok_or_else(|| format!("foul_excluded action {action} is out of range"))? = true;
         }
+        let turn_fouls = state
+            .turn_fouls
+            .iter()
+            .map(|csa| {
+                csa_to_move(csa, game.position())
+                    .map_err(|_| format!("invalid turn_fouls move {csa:?}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             game,
             side,
             last_capture,
             foul_excluded,
+            turn_fouls,
         })
     }
 }
@@ -656,6 +680,8 @@ struct GameSlot {
     last_capture_board_kind: Option<PieceKind>,
     last_capture_to: Option<Square>,
     foul_excluded: Vec<bool>,
+    // 手番側のこのターンの反則の手 (本手で空にする)。マスク 2 の入力。
+    turn_fouls: Vec<Move>,
     ply: u16,
     pending: Option<PendingStep>,
     buffers: GameBuffers,
@@ -679,11 +705,12 @@ impl GameSlot {
             let state = states
                 .get(game_index)
                 .ok_or_else(|| format!("no initial state for game {game_index}"))?;
-            let (last_capture_kind, last_capture_board_kind, last_capture_to) =
-                match state.last_capture {
-                    Some((kind, board_kind, square)) => (Some(kind), Some(board_kind), Some(square)),
-                    None => (None, None, None),
-                };
+            let (last_capture_kind, last_capture_board_kind, last_capture_to) = match state
+                .last_capture
+            {
+                Some((kind, board_kind, square)) => (Some(kind), Some(board_kind), Some(square)),
+                None => (None, None, None),
+            };
             return Ok(Self {
                 game_index,
                 game: state.game.clone(),
@@ -695,6 +722,7 @@ impl GameSlot {
                 last_capture_board_kind,
                 last_capture_to,
                 foul_excluded: state.foul_excluded.clone(),
+                turn_fouls: state.turn_fouls.clone(),
                 ply: 0,
                 pending: None,
                 buffers: GameBuffers::default(),
@@ -723,6 +751,7 @@ impl GameSlot {
             last_capture_board_kind: None,
             last_capture_to: None,
             foul_excluded: vec![false; config.action_count],
+            turn_fouls: Vec::new(),
             ply: 0,
             pending: None,
             buffers: GameBuffers::default(),
@@ -1345,6 +1374,29 @@ impl GameSlot {
                 mask = pruned;
             }
         }
+        if config.uses_foul_mask2(self.game_index, color) {
+            // マスク 2 は従来のマスクと別の除外の集合。除外で候補が尽きたら、マスク 2 を外したマスクに戻す。
+            let observation = FoulMask2Observation {
+                in_check: matches!(
+                    self.game.last_info(),
+                    Some(Info::Check) | Some(Info::FoulUnderCheck)
+                ),
+                last_lost_piece_square: self.last_capture_to,
+                turn_fouls: &self.turn_fouls,
+                piece_totals: &config.piece_totals,
+            };
+            let mut pruned = mask.clone();
+            for (engine_action, _rules) in
+                foul_mask2_actions(self.game.position(), &setting, &observation)
+            {
+                if let Some(action) = config.engine_action_to_policy(engine_action, color) {
+                    pruned[action] = 0;
+                }
+            }
+            if pruned.iter().any(|allowed| *allowed != 0) {
+                mask = pruned;
+            }
+        }
         mask
     }
 
@@ -1568,10 +1620,12 @@ impl GameSlot {
                         self.foul_excluded[equivalent] = true;
                     }
                 }
+                self.turn_fouls.push(mv);
             } else {
                 self.side[side_index].last_turn_fouled = self.side[side_index].turn_fouled;
                 self.side[side_index].turn_fouled = false;
                 self.foul_excluded.fill(false);
+                self.turn_fouls.clear();
                 let kind = self
                     .game
                     .position()
@@ -1716,7 +1770,8 @@ impl PySelfPlayBatch {
         current_channels,
         thread_count=None,
         step_payload_width=0,
-        initial_states=None
+        initial_states=None,
+        foul_mask2=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -1751,6 +1806,7 @@ impl PySelfPlayBatch {
         thread_count: Option<usize>,
         step_payload_width: usize,
         initial_states: Option<Vec<PyInitialState>>,
+        foul_mask2: Option<Vec<(bool, bool)>>,
     ) -> PyResult<Self> {
         if game_count == 0 {
             return Err(PyValueError::new_err("game_count must be positive"));
@@ -1842,7 +1898,10 @@ impl PySelfPlayBatch {
         });
         let near_attack = premove_attack
             || writers.iter().any(|writer| {
-                matches!(writer, PlaneWriter::AttackNear | PlaneWriter::AttackFarUnknown)
+                matches!(
+                    writer,
+                    PlaneWriter::AttackNear | PlaneWriter::AttackFarUnknown
+                )
             });
         if history_channels
             .iter()
@@ -1880,6 +1939,35 @@ impl PySelfPlayBatch {
                 "first_move_foul_loss and foul_free cannot be enabled together",
             ));
         }
+        let foul_mask2: Vec<[bool; 2]> = foul_mask2
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(black, white)| [black, white])
+            .collect();
+        if !foul_mask2.is_empty() && foul_mask2.len() != game_count {
+            return Err(PyValueError::new_err(
+                "foul_mask2 must have game_count entries",
+            ));
+        }
+        if foul_free && foul_mask2.iter().flatten().any(|enabled| *enabled) {
+            return Err(PyValueError::new_err(
+                "foul_mask2 and foul_free cannot be enabled together",
+            ));
+        }
+        let piece_totals = PieceTotals::from_position(
+            GameApi::new(
+                &initial_sfen,
+                game_kind,
+                true,
+                promotion_rank,
+                initial_fouls,
+                initial_fouls,
+                draw_move_count,
+                None,
+            )
+            .map_err(|error| PyValueError::new_err(error.to_string()))?
+            .position(),
+        );
         let mut config = DriverConfig {
             initial_sfen,
             game_kind,
@@ -1887,6 +1975,8 @@ impl PySelfPlayBatch {
             initial_fouls,
             draw_move_count,
             foul_mask,
+            foul_mask2,
+            piece_totals,
             foul_free,
             ban_first_moves,
             banned_first_actions,

@@ -158,6 +158,62 @@ impl PyGame {
         ))
     }
 
+    /// 手番 `csa_color` の見た目上の合法手のうち、マスク 2(観測から反則と確定する手)が落とす手の engine の
+    /// 行動番号と、落とした規則のビット(`FOUL_MASK2_RULES` の index がビットの位置)。行動番号の昇順。
+    /// 盤面からは `csa_color` の駒と持駒しか読まない。`turn_fouls` はこのターンの反則の手(CSA)、`in_check` は
+    /// このターンが王手を受けているか、`last_lost_piece_square` は直前の相手の本手が自駒を取ったマス、
+    /// `initial_sfen` は対局の初期局面(駒の総数を数える)。
+    #[pyo3(signature = (csa_color, turn_fouls, in_check, last_lost_piece_square, initial_sfen))]
+    fn foul_mask2_actions(
+        &self,
+        csa_color: &str,
+        turn_fouls: Vec<String>,
+        in_check: bool,
+        last_lost_piece_square: Option<(u8, u8)>,
+        initial_sfen: &str,
+    ) -> PyResult<Vec<(usize, u16)>> {
+        let color =
+            csa_color_to_color(csa_color).ok_or_else(|| PyValueError::new_err("invalid color"))?;
+        let mut position = self.inner.position().clone();
+        position.side_to_move_set(color);
+        let fouls = turn_fouls
+            .iter()
+            .map(|csa| {
+                tsuitate_game::csa_to_move(csa, &position)
+                    .map_err(|e| PyValueError::new_err(format!("invalid foul move: {e:?}")))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let square = last_lost_piece_square
+            .map(|(file, rank)| {
+                shogi_core::Square::new(file, rank)
+                    .ok_or_else(|| PyValueError::new_err("invalid capture square"))
+            })
+            .transpose()?;
+        let setting = self.inner.setting();
+        let initial = GameApi::new(
+            initial_sfen,
+            setting.game_kind.to_u8(),
+            true,
+            setting.promotion_rank,
+            0,
+            0,
+            0,
+            None,
+        )
+        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        let totals = crate::PieceTotals::from_position(initial.position());
+        Ok(crate::foul_mask2_actions(
+            &position,
+            setting,
+            &crate::FoulMask2Observation {
+                in_check,
+                last_lost_piece_square: square,
+                turn_fouls: &fouls,
+                piece_totals: &totals,
+            },
+        ))
+    }
+
     fn action_index_to_move(&self, action_index: usize) -> Option<String> {
         self.inner.action_index_to_csa_move(action_index)
     }
@@ -249,5 +305,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("INFO_CHECKMATE", Info::Checkmate as u8)?;
     m.add("INFO_LOSS_BY_FOUL", Info::LossByFoul as u8)?;
     m.add("INFO_DRAW", Info::Draw as u8)?;
+    m.add("FOUL_MASK2_RULES", crate::FOUL_MASK2_RULE_NAMES.to_vec())?;
     Ok(())
 }
