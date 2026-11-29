@@ -353,6 +353,10 @@ struct PySideToMoveStart {
     last_check_king_candidate: Option<Vec<f32>>,
     #[pyo3(default)]
     last_check_attack_near: Option<Vec<f32>>,
+    // SideState::premove_attack (自駒の利き数の全部と飛び利き 1 マス目まで) を、出力 square 順で。
+    // キーが無いか None なら、相手の本手が来るまで現局面の値を使う (従来どおり)。
+    #[pyo3(default)]
+    premove_attack: Option<(Vec<u8>, Vec<u8>)>,
 }
 
 #[derive(FromPyObject)]
@@ -401,6 +405,20 @@ fn start_kind(kind: &str) -> Result<PieceKind, String> {
 
 fn start_optional_kind(kind: Option<&String>) -> Result<Option<PieceKind>, String> {
     kind.map(|kind| start_kind(kind)).transpose()
+}
+
+// 出力 square 順の利き数を、GameApi::attack_counts の並び (SFEN 順。GameSlot::attack_value が読む
+// 添字) へ並べ直す。
+fn attack_counts_from_output_order(values: &[u8], color: Color, config: &DriverConfig) -> Vec<u8> {
+    let mut counts = vec![0u8; config.board_size * config.board_size];
+    for square in Square::all() {
+        if let Some(index) = config.output_square(square, color) {
+            let row = square.rank() as usize - 1;
+            let column = config.board_size - square.file() as usize;
+            counts[row * config.board_size + column] = values[index];
+        }
+    }
+    counts
 }
 
 impl InitialState {
@@ -459,6 +477,18 @@ impl InitialState {
         {
             return Err("last_check_attack_near must have one value per square".to_string());
         }
+        let premove_attack = match &mover.premove_attack {
+            None => None,
+            Some((all, near)) => {
+                if all.len() != config.square_count || near.len() != config.square_count {
+                    return Err("premove_attack must have one value per square".to_string());
+                }
+                Some((
+                    attack_counts_from_output_order(all, color, config),
+                    attack_counts_from_output_order(near, color, config),
+                ))
+            }
+        };
         let side_to_move = SideState {
             self_last_check: mover.self_last_check,
             turn_fouled: mover.turn_fouled,
@@ -472,7 +502,7 @@ impl InitialState {
             kept_king_candidate: mover.kept_king_candidate.clone(),
             last_check_king_candidate: mover.last_check_king_candidate.clone(),
             last_check_attack_near: mover.last_check_attack_near.clone(),
-            premove_attack: None,
+            premove_attack,
         };
         let opponent = SideState {
             self_last_check: state.opponent.self_last_check,
