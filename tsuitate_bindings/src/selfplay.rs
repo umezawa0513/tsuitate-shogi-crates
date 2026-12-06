@@ -107,6 +107,7 @@ enum PlaneWriter {
     AttackFarUnknown,
     PremoveAttackNear,
     PremoveAttackFarUnknown,
+    CaptureKind(PieceKind),
 }
 
 impl PlaneWriter {
@@ -178,6 +179,7 @@ impl PlaneWriter {
             ["attack_far_unknown"] => Ok(Self::AttackFarUnknown),
             ["premove_attack_near"] => Ok(Self::PremoveAttackNear),
             ["premove_attack_far_unknown"] => Ok(Self::PremoveAttackFarUnknown),
+            ["capture_kind", piece] => Ok(Self::CaptureKind(kind(piece)?)),
             _ => Err(format!("unknown observation plane writer {value:?}")),
         }
     }
@@ -1343,6 +1345,13 @@ impl GameSlot {
                         color,
                         config,
                     );
+                }
+                PlaneWriter::CaptureKind(kind) => {
+                    // 相手の直前の本手で取られた駒の駒種なら全面 1.0 (位置は書かない)。Capture と同じく
+                    // 取られたマスがあるときだけ。
+                    if self.last_capture_kind == Some(kind) && self.last_capture_to.is_some() {
+                        Self::fill_channel(&mut frame, channel, config, 1.0);
+                    }
                 }
             }
         }
