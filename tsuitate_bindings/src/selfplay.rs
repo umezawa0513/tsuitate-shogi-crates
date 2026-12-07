@@ -108,6 +108,10 @@ enum PlaneWriter {
     PremoveAttackNear,
     PremoveAttackFarUnknown,
     CaptureKind(PieceKind),
+    PremoveAttackDiffMinus,
+    PremoveAttackDiffPlus,
+    LastRealAttackDiffPlus,
+    LastRealAttackDiffMinus,
 }
 
 impl PlaneWriter {
@@ -180,6 +184,10 @@ impl PlaneWriter {
             ["premove_attack_near"] => Ok(Self::PremoveAttackNear),
             ["premove_attack_far_unknown"] => Ok(Self::PremoveAttackFarUnknown),
             ["capture_kind", piece] => Ok(Self::CaptureKind(kind(piece)?)),
+            ["premove_attack_diff_minus"] => Ok(Self::PremoveAttackDiffMinus),
+            ["premove_attack_diff_plus"] => Ok(Self::PremoveAttackDiffPlus),
+            ["last_real_attack_diff_plus"] => Ok(Self::LastRealAttackDiffPlus),
+            ["last_real_attack_diff_minus"] => Ok(Self::LastRealAttackDiffMinus),
             _ => Err(format!("unknown observation plane writer {value:?}")),
         }
     }
@@ -218,11 +226,13 @@ struct DriverConfig {
     king_candidate: bool,
     // last_check_* の writer のどれかを選んだときだけ、観測のたびに直近の王手の値を入れ替える。
     last_check: bool,
-    // attack_near・attack_far_unknown・premove_attack_* の writer のどれかを選んだときだけ、観測のたびに
-    // 飛び利き 1 マス目までの利き数を取る。
+    // attack_near・attack_far_unknown・premove_attack_near・premove_attack_far_unknown の writer のどれかを
+    // 選んだときだけ、観測のたびに飛び利き 1 マス目までの利き数を取る。
     near_attack: bool,
     // premove_attack_* の writer のどれかを選んだときだけ、着手の直前に相手の利き数を取る。
     premove_attack: bool,
+    // last_real_attack_diff_* の writer のどれかを選んだときだけ、本手の直前・直後に手番側の利き数を取る。
+    last_real_attack: bool,
     assemble_inputs: bool,
     history_frames: usize,
     history_channels: Vec<usize>,
@@ -330,6 +340,10 @@ struct SideState {
     // 直前の盤面で取ったもの (env の _premove_reach)。相手の本手のたびに入れ替える。None なら
     // 現局面の値を使う。
     premove_attack: Option<(Vec<u8>, Vec<u8>)>,
+    // このプレイヤーの直前の本手の直前と直後の、自駒の利き数 (SFEN 順。env の
+    // _last_real_attack_counts_before・_after)。このプレイヤーの本手のたびに入れ替える。None なら
+    // 両方とも現局面の値を使う。
+    last_real_attack: Option<(Vec<u8>, Vec<u8>)>,
 }
 
 // 途中局面から始める局の、Python から受け取る状態 (initial_states の 1 要素)。マスは絶対座標の
@@ -359,6 +373,10 @@ struct PySideToMoveStart {
     // キーが無いか None なら、相手の本手が来るまで現局面の値を使う (従来どおり)。
     #[pyo3(default)]
     premove_attack: Option<(Vec<u8>, Vec<u8>)>,
+    // SideState::last_real_attack (直前の本手の直前と直後の自駒の利き数) を、出力 square 順で。
+    // キーが無いか None なら、このプレイヤーの次の本手まで現局面の値を使う。
+    #[pyo3(default)]
+    last_real_attack: Option<(Vec<u8>, Vec<u8>)>,
 }
 
 #[derive(FromPyObject)]
@@ -491,6 +509,18 @@ impl InitialState {
                 ))
             }
         };
+        let last_real_attack = match &mover.last_real_attack {
+            None => None,
+            Some((before, after)) => {
+                if before.len() != config.square_count || after.len() != config.square_count {
+                    return Err("last_real_attack must have one value per square".to_string());
+                }
+                Some((
+                    attack_counts_from_output_order(before, color, config),
+                    attack_counts_from_output_order(after, color, config),
+                ))
+            }
+        };
         let side_to_move = SideState {
             self_last_check: mover.self_last_check,
             turn_fouled: mover.turn_fouled,
@@ -505,6 +535,7 @@ impl InitialState {
             last_check_king_candidate: mover.last_check_king_candidate.clone(),
             last_check_attack_near: mover.last_check_attack_near.clone(),
             premove_attack,
+            last_real_attack,
         };
         let opponent = SideState {
             self_last_check: state.opponent.self_last_check,
@@ -850,6 +881,28 @@ impl GameSlot {
                 near_count > 0
             };
             if on {
+                Self::write_square(frame, channel, square, color, config, 1.0);
+            }
+        }
+    }
+
+    // observation._write_premove_attack_diff_planes・_write_last_real_attack_diff_planes: 利き数が
+    // from で 0、to で 0 より大きいマスに 1.0。
+    fn write_attack_gained(
+        frame: &mut [f32],
+        channel: usize,
+        from: &[u8],
+        to: &[u8],
+        color: Color,
+        config: &DriverConfig,
+    ) {
+        for square in Square::all() {
+            if config.output_square(square, color).is_none() {
+                continue;
+            }
+            if Self::attack_value(from, square, config) == 0
+                && Self::attack_value(to, square, config) > 0
+            {
                 Self::write_square(frame, channel, square, color, config, 1.0);
             }
         }
@@ -1353,6 +1406,36 @@ impl GameSlot {
                         Self::fill_channel(&mut frame, channel, config, 1.0);
                     }
                 }
+                PlaneWriter::PremoveAttackDiffMinus | PlaneWriter::PremoveAttackDiffPlus => {
+                    // 相手の直前の本手の直前の盤面での自駒の利き数 (pre) と現局面の利き数 (post) の差。
+                    // マイナス = post にだけ利きがあるマス、プラス = pre にだけ利きがあるマス。相手の本手が
+                    // まだ無ければ pre は現局面の値 (env と同じ)。
+                    let pre = match &side.premove_attack {
+                        Some((all, _near)) => all.as_slice(),
+                        None => attack_counts.as_slice(),
+                    };
+                    let (from, to) = if matches!(writer, PlaneWriter::PremoveAttackDiffMinus) {
+                        (pre, attack_counts.as_slice())
+                    } else {
+                        (attack_counts.as_slice(), pre)
+                    };
+                    Self::write_attack_gained(&mut frame, channel, from, to, color, config);
+                }
+                PlaneWriter::LastRealAttackDiffPlus | PlaneWriter::LastRealAttackDiffMinus => {
+                    // 自分の直前の本手の直前 (before) と直後 (after) の自駒の利き数の差。プラス = after に
+                    // だけ利きがあるマス、マイナス = before にだけ利きがあるマス。直前の本手がまだ無ければ
+                    // 両方とも現局面の値 (env と同じ)。
+                    let (before, after) = match &side.last_real_attack {
+                        Some((before, after)) => (before.as_slice(), after.as_slice()),
+                        None => (attack_counts.as_slice(), attack_counts.as_slice()),
+                    };
+                    let (from, to) = if matches!(writer, PlaneWriter::LastRealAttackDiffPlus) {
+                        (before, after)
+                    } else {
+                        (after, before)
+                    };
+                    Self::write_attack_gained(&mut frame, channel, from, to, color, config);
+                }
             }
         }
         frame
@@ -1629,6 +1712,11 @@ impl GameSlot {
                 self.game.attack_counts(opponent, true, Some(1)),
             )
         });
+        // env.apply の before_counts[color]: 着手の直前の盤面での手番側の利き数。本手なら着手後の
+        // 利き数と組にして手番側の last_real_attack にする。
+        let own_before = config
+            .last_real_attack
+            .then(|| self.game.attack_counts(pending.color, true, None));
         let moved = self.game.make_move_raw(mv);
         self.ply = self.ply.saturating_add(1);
 
@@ -1680,6 +1768,10 @@ impl GameSlot {
                 side.last_real_promoted = promoted;
                 side.my_capture_kind = capture_kind;
                 side.my_capture_to = Some(move_to(mv));
+                if let Some(before) = own_before {
+                    let after = self.game.attack_counts(pending.color, true, None);
+                    self.side[side_index].last_real_attack = Some((before, after));
+                }
                 if let Some(premove) = opponent_premove {
                     self.side[1 - side_index].premove_attack = Some(premove);
                 }
@@ -1932,16 +2024,27 @@ impl PySelfPlayBatch {
         let premove_attack = writers.iter().any(|writer| {
             matches!(
                 writer,
-                PlaneWriter::PremoveAttackNear | PlaneWriter::PremoveAttackFarUnknown
+                PlaneWriter::PremoveAttackNear
+                    | PlaneWriter::PremoveAttackFarUnknown
+                    | PlaneWriter::PremoveAttackDiffMinus
+                    | PlaneWriter::PremoveAttackDiffPlus
             )
         });
-        let near_attack = premove_attack
-            || writers.iter().any(|writer| {
-                matches!(
-                    writer,
-                    PlaneWriter::AttackNear | PlaneWriter::AttackFarUnknown
-                )
-            });
+        let near_attack = writers.iter().any(|writer| {
+            matches!(
+                writer,
+                PlaneWriter::AttackNear
+                    | PlaneWriter::AttackFarUnknown
+                    | PlaneWriter::PremoveAttackNear
+                    | PlaneWriter::PremoveAttackFarUnknown
+            )
+        });
+        let last_real_attack = writers.iter().any(|writer| {
+            matches!(
+                writer,
+                PlaneWriter::LastRealAttackDiffPlus | PlaneWriter::LastRealAttackDiffMinus
+            )
+        });
         if history_channels
             .iter()
             .chain(real_history_channels.iter())
@@ -2037,6 +2140,7 @@ impl PySelfPlayBatch {
             last_check,
             near_attack,
             premove_attack,
+            last_real_attack,
             assemble_inputs,
             history_frames,
             history_channels,
