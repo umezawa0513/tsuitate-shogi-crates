@@ -2467,19 +2467,30 @@ impl PySelfPlayBatch {
         Ok(result)
     }
 
-    fn take_records<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    /// Packs every game of this batch, followed by the games of each batch in ``others`` (in order), into one set
+    /// of arrays. The batches must share the observation and action layout.
+    #[pyo3(signature = (others=Vec::new()))]
+    fn take_records<'py>(
+        &mut self,
+        py: Python<'py>,
+        mut others: Vec<PyRefMut<'py, PySelfPlayBatch>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
         let started = Instant::now();
-        if !self.done() {
-            return Err(PyRuntimeError::new_err(
-                "take_records requires every requested game to be complete",
-            ));
+        let mut games = self.take_finished_games()?;
+        for other in others.iter_mut() {
+            let (mine, theirs) = (&self.config, &other.config);
+            if mine.writers.len() != theirs.writers.len()
+                || mine.board_size != theirs.board_size
+                || mine.square_count != theirs.square_count
+                || mine.action_count != theirs.action_count
+                || mine.step_payload_width != theirs.step_payload_width
+            {
+                return Err(PyValueError::new_err(
+                    "take_records: the batches do not share the observation and action layout",
+                ));
+            }
+            games.extend(other.take_finished_games()?);
         }
-        if self.taken {
-            return Err(PyRuntimeError::new_err(
-                "take_records may only be called once",
-            ));
-        }
-        self.taken = true;
         struct PackedColumns {
             frames: Vec<u16>,
             masks: Vec<u8>,
@@ -2497,25 +2508,16 @@ impl PySelfPlayBatch {
             offsets: Vec<i64>,
             results: Vec<i8>,
         }
-        let game_count = self.game_count;
+        let game_count = games.len();
         let frame_size = self.config.writers.len() * self.config.square_count;
         let action_count = self.config.action_count;
         let payload_width = self.config.step_payload_width;
         let square_count = self.config.square_count;
-        let finished_games = &mut self.finished;
         let pool = &self.pool;
         // Pack without holding the GIL: frames and masks (the large columns) are copied game by game into
         // preallocated buffers on the driver's thread pool; the other columns are reserved for the total step count.
         let columns = py
             .detach(move || -> Result<PackedColumns, String> {
-                let mut games = Vec::with_capacity(finished_games.len());
-                for (expected, game) in finished_games.iter_mut().enumerate() {
-                    let finished = game.take().ok_or_else(|| "missing finished game".to_string())?;
-                    if finished.game_index != expected {
-                        return Err("finished game order is corrupted".to_string());
-                    }
-                    games.push(finished);
-                }
                 let total: usize = games.iter().map(|game| game.buffers.steps()).sum();
                 let build = || {
                     (
@@ -2657,6 +2659,32 @@ impl PySelfPlayBatch {
 }
 
 impl PySelfPlayBatch {
+    /// Takes the finished games in game order (``take_records`` may only take them once).
+    fn take_finished_games(&mut self) -> PyResult<Vec<FinishedGame>> {
+        if !self.done() {
+            return Err(PyRuntimeError::new_err(
+                "take_records requires every requested game to be complete",
+            ));
+        }
+        if self.taken {
+            return Err(PyRuntimeError::new_err(
+                "take_records may only be called once",
+            ));
+        }
+        self.taken = true;
+        let mut games = Vec::with_capacity(self.finished.len());
+        for (expected, game) in self.finished.iter_mut().enumerate() {
+            let finished = game
+                .take()
+                .ok_or_else(|| PyRuntimeError::new_err("missing finished game"))?;
+            if finished.game_index != expected {
+                return Err(PyRuntimeError::new_err("finished game order is corrupted"));
+            }
+            games.push(finished);
+        }
+        Ok(games)
+    }
+
     fn finish_completed_slots(&mut self) -> PyResult<()> {
         for slot_index in 0..self.slots.len() {
             let should_finish = self.slots[slot_index]
