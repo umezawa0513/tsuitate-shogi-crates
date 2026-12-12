@@ -1867,6 +1867,24 @@ pub(crate) struct PySelfPlayBatch {
     pack_seconds: f64,
 }
 
+/// Concatenates ``parts`` (whose lengths sum to ``total``) into one vector, copying the parts in parallel.
+fn concat_parallel<T: Copy + Default + Send + Sync>(parts: Vec<&[T]>, total: usize) -> Vec<T> {
+    let mut out = vec![T::default(); total];
+    let mut rest = out.as_mut_slice();
+    let mut targets = Vec::with_capacity(parts.len());
+    for part in &parts {
+        let (head, tail) = std::mem::take(&mut rest).split_at_mut(part.len());
+        targets.push(head);
+        rest = tail;
+    }
+    assert!(rest.is_empty(), "parts do not fill the packed column");
+    targets
+        .into_par_iter()
+        .zip(parts.into_par_iter())
+        .for_each(|(target, part)| target.copy_from_slice(part));
+    out
+}
+
 #[pymethods]
 impl PySelfPlayBatch {
     #[new]
@@ -2232,11 +2250,14 @@ impl PySelfPlayBatch {
         results
     }
 
+    /// With ``frame_bits``, frames are returned as float16 bits (``uint16``, the same values ``take_records`` packs as ``frame_bits``).
+    #[pyo3(signature = (frame_bits=false))]
     fn observe_batch<'py>(
         &mut self,
         py: Python<'py>,
+        frame_bits: bool,
     ) -> PyResult<(
-        Bound<'py, PyArray4<f32>>,
+        Bound<'py, PyAny>,
         Bound<'py, PyArray4<f32>>,
         Bound<'py, PyArray2<u8>>,
         Bound<'py, PyArray1<i64>>,
@@ -2279,38 +2300,61 @@ impl PySelfPlayBatch {
         rows.sort_by_key(|row| row.slot_index);
         self.pending_slots = rows.iter().map(|row| row.slot_index).collect();
         let row_count = rows.len();
-        let mut frames =
-            Vec::with_capacity(row_count * self.config.writers.len() * self.config.square_count);
-        let mut inputs =
-            Vec::with_capacity(row_count * self.config.input_channels * self.config.square_count);
-        let mut masks = Vec::with_capacity(row_count * self.config.action_count);
-        let mut slot_ids = Vec::with_capacity(row_count);
-        let mut colors = Vec::with_capacity(row_count);
-        let mut move_counts = Vec::with_capacity(row_count);
-        let mut plies = Vec::with_capacity(row_count);
-        let mut first_moves = Vec::with_capacity(row_count);
-        for row in rows {
-            frames.extend(row.frame);
-            inputs.extend(row.input);
-            masks.extend(row.mask);
-            slot_ids.push(row.slot_index as i64);
-            colors.push(row.color as i64);
-            move_counts.push(row.move_count as i64);
-            plies.push(row.ply as i64);
-            first_moves.push(row.first_move);
-        }
+        let frame_size = self.config.writers.len() * self.config.square_count;
+        let input_size = self.config.input_channels * self.config.square_count;
+        let action_count = self.config.action_count;
+        let slots = &self.slots;
+        // Concatenate the rows without holding the GIL.
+        let (frames, bits, inputs, masks, slot_ids, colors, move_counts, plies, first_moves) =
+            py.detach(move || {
+                let mut frames = Vec::with_capacity(if frame_bits { 0 } else { row_count * frame_size });
+                let mut bits = Vec::with_capacity(if frame_bits { row_count * frame_size } else { 0 });
+                let mut inputs = Vec::with_capacity(row_count * input_size);
+                let mut masks = Vec::with_capacity(row_count * action_count);
+                let mut slot_ids = Vec::with_capacity(row_count);
+                let mut colors = Vec::with_capacity(row_count);
+                let mut move_counts = Vec::with_capacity(row_count);
+                let mut plies = Vec::with_capacity(row_count);
+                let mut first_moves = Vec::with_capacity(row_count);
+                for row in rows {
+                    if frame_bits {
+                        let pending = slots[row.slot_index]
+                            .as_ref()
+                            .and_then(|slot| slot.pending.as_ref())
+                            .expect("an observed slot holds its pending step");
+                        bits.extend_from_slice(&pending.frame_bits);
+                    } else {
+                        frames.extend(row.frame);
+                    }
+                    inputs.extend(row.input);
+                    masks.extend(row.mask);
+                    slot_ids.push(row.slot_index as i64);
+                    colors.push(row.color as i64);
+                    move_counts.push(row.move_count as i64);
+                    plies.push(row.ply as i64);
+                    first_moves.push(row.first_move);
+                }
+                (frames, bits, inputs, masks, slot_ids, colors, move_counts, plies, first_moves)
+            });
+        let frame_shape = (
+            row_count,
+            self.config.writers.len(),
+            self.config.board_size,
+            self.config.board_size,
+        );
+        let frames = if frame_bits {
+            Array4::from_shape_vec(frame_shape, bits)
+                .expect("observation frame shape is internally consistent")
+                .into_pyarray(py)
+                .into_any()
+        } else {
+            Array4::from_shape_vec(frame_shape, frames)
+                .expect("observation frame shape is internally consistent")
+                .into_pyarray(py)
+                .into_any()
+        };
         let result = (
-            Array4::from_shape_vec(
-                (
-                    row_count,
-                    self.config.writers.len(),
-                    self.config.board_size,
-                    self.config.board_size,
-                ),
-                frames,
-            )
-            .expect("observation frame shape is internally consistent")
-            .into_pyarray(py),
+            frames,
             Array4::from_shape_vec(
                 (
                     row_count,
@@ -2436,50 +2480,118 @@ impl PySelfPlayBatch {
             ));
         }
         self.taken = true;
-        let mut frames = Vec::new();
-        let mut masks = Vec::new();
-        let mut actions = Vec::new();
-        let mut players = Vec::new();
-        let mut fouls_own = Vec::new();
-        let mut fouls_opp = Vec::new();
-        let mut plies = Vec::new();
-        let mut move_counts = Vec::new();
-        let mut infos = Vec::new();
-        let mut behavior_probs = Vec::new();
-        let mut step_payloads = Vec::new();
-        let mut opponent_boards = Vec::new();
-        let mut rewards = Vec::new();
-        let mut offsets = Vec::with_capacity(self.game_count + 1);
-        let mut results = Vec::with_capacity(self.game_count);
-        offsets.push(0);
-        for (expected, game) in self.finished.iter_mut().enumerate() {
-            let finished = game
-                .take()
-                .ok_or_else(|| PyRuntimeError::new_err("missing finished game"))?;
-            if finished.game_index != expected {
-                return Err(PyRuntimeError::new_err("finished game order is corrupted"));
-            }
-            let steps = finished.buffers.steps();
-            frames.extend(finished.buffers.frame_bits);
-            masks.extend(finished.buffers.masks);
-            actions.extend(finished.buffers.actions);
-            players.extend(finished.buffers.players);
-            fouls_own.extend(finished.buffers.fouls_own);
-            fouls_opp.extend(finished.buffers.fouls_opp);
-            plies.extend(finished.buffers.plies);
-            move_counts.extend(finished.buffers.move_counts);
-            infos.extend(finished.buffers.infos);
-            behavior_probs.extend(finished.buffers.behavior_probs);
-            step_payloads.extend(finished.buffers.step_payload);
-            opponent_boards.extend(finished.buffers.opponent_board);
-            let previous = rewards.len();
-            rewards.resize(previous + steps, 0.0);
-            if steps > 0 {
-                rewards[previous + steps - 1] = finished.result_black as f32;
-            }
-            offsets.push((previous + steps) as i64);
-            results.push(finished.result_black);
+        struct PackedColumns {
+            frames: Vec<u16>,
+            masks: Vec<u8>,
+            actions: Vec<i16>,
+            players: Vec<u8>,
+            fouls_own: Vec<i16>,
+            fouls_opp: Vec<i16>,
+            plies: Vec<u16>,
+            move_counts: Vec<u16>,
+            infos: Vec<u8>,
+            behavior_probs: Vec<f32>,
+            step_payloads: Vec<f32>,
+            opponent_boards: Vec<u8>,
+            rewards: Vec<f32>,
+            offsets: Vec<i64>,
+            results: Vec<i8>,
         }
+        let game_count = self.game_count;
+        let frame_size = self.config.writers.len() * self.config.square_count;
+        let action_count = self.config.action_count;
+        let payload_width = self.config.step_payload_width;
+        let square_count = self.config.square_count;
+        let finished_games = &mut self.finished;
+        let pool = &self.pool;
+        // Pack without holding the GIL: frames and masks (the large columns) are copied game by game into
+        // preallocated buffers on the driver's thread pool; the other columns are reserved for the total step count.
+        let columns = py
+            .detach(move || -> Result<PackedColumns, String> {
+                let mut games = Vec::with_capacity(finished_games.len());
+                for (expected, game) in finished_games.iter_mut().enumerate() {
+                    let finished = game.take().ok_or_else(|| "missing finished game".to_string())?;
+                    if finished.game_index != expected {
+                        return Err("finished game order is corrupted".to_string());
+                    }
+                    games.push(finished);
+                }
+                let total: usize = games.iter().map(|game| game.buffers.steps()).sum();
+                let build = || {
+                    (
+                        concat_parallel(
+                            games.iter().map(|game| game.buffers.frame_bits.as_slice()).collect(),
+                            total * frame_size,
+                        ),
+                        concat_parallel(
+                            games.iter().map(|game| game.buffers.masks.as_slice()).collect(),
+                            total * action_count,
+                        ),
+                    )
+                };
+                let (frames, masks) = if let Some(pool) = pool {
+                    pool.install(build)
+                } else {
+                    build()
+                };
+                let mut columns = PackedColumns {
+                    frames,
+                    masks,
+                    actions: Vec::with_capacity(total),
+                    players: Vec::with_capacity(total),
+                    fouls_own: Vec::with_capacity(total),
+                    fouls_opp: Vec::with_capacity(total),
+                    plies: Vec::with_capacity(total),
+                    move_counts: Vec::with_capacity(total),
+                    infos: Vec::with_capacity(total),
+                    behavior_probs: Vec::with_capacity(total),
+                    step_payloads: Vec::with_capacity(total * payload_width),
+                    opponent_boards: Vec::with_capacity(total * square_count),
+                    rewards: Vec::with_capacity(total),
+                    offsets: Vec::with_capacity(game_count + 1),
+                    results: Vec::with_capacity(game_count),
+                };
+                columns.offsets.push(0);
+                for finished in games {
+                    let steps = finished.buffers.steps();
+                    columns.actions.extend(finished.buffers.actions);
+                    columns.players.extend(finished.buffers.players);
+                    columns.fouls_own.extend(finished.buffers.fouls_own);
+                    columns.fouls_opp.extend(finished.buffers.fouls_opp);
+                    columns.plies.extend(finished.buffers.plies);
+                    columns.move_counts.extend(finished.buffers.move_counts);
+                    columns.infos.extend(finished.buffers.infos);
+                    columns.behavior_probs.extend(finished.buffers.behavior_probs);
+                    columns.step_payloads.extend(finished.buffers.step_payload);
+                    columns.opponent_boards.extend(finished.buffers.opponent_board);
+                    let previous = columns.rewards.len();
+                    columns.rewards.resize(previous + steps, 0.0);
+                    if steps > 0 {
+                        columns.rewards[previous + steps - 1] = finished.result_black as f32;
+                    }
+                    columns.offsets.push((previous + steps) as i64);
+                    columns.results.push(finished.result_black);
+                }
+                Ok(columns)
+            })
+            .map_err(PyRuntimeError::new_err)?;
+        let PackedColumns {
+            frames,
+            masks,
+            actions,
+            players,
+            fouls_own,
+            fouls_opp,
+            plies,
+            move_counts,
+            infos,
+            behavior_probs,
+            step_payloads,
+            opponent_boards,
+            rewards,
+            offsets,
+            results,
+        } = columns;
         let total_steps = actions.len();
         let packed = PyDict::new(py);
         packed.set_item(
